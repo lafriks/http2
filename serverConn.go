@@ -622,7 +622,7 @@ func (sc *serverConn) handleStreams() {
 			strm.body.closeWithError(io.ErrUnexpectedEOF)
 		} else {
 			releaseStreamBody(strm)
-			ctxPool.Put(strm.ctx)
+			releaseCtx(strm.ctx)
 			streamPool.Put(strm)
 		}
 
@@ -735,9 +735,12 @@ loop:
 				// the stream ended while the handler was running:
 				// closeStream already did the accounting and ended the
 				// body pipe, only the recycling waited for the handler
-				// to let go of the ctx
-				releaseStreamBody(strm)
-				ctxPool.Put(strm.ctx)
+				// to let go of the ctx; a timed out handler never does
+				if strm.ctx.LastTimeoutErrorResponse() == nil {
+					releaseStreamBody(strm)
+					releaseCtx(strm.ctx)
+				}
+
 				streamPool.Put(strm)
 
 				continue loop
@@ -1289,11 +1292,18 @@ var ctxPool = sync.Pool{
 	},
 }
 
-func (sc *serverConn) createStream(c net.Conn, frameType FrameType, strm *Stream) {
-	ctx := ctxPool.Get().(*fasthttp.RequestCtx)
+// releaseCtx recycles the ctx of a finished stream. Resetting it here, as
+// fasthttp does once a response is written, runs the response completion
+// callback and frees the bodies right away.
+func releaseCtx(ctx *fasthttp.RequestCtx) {
 	ctx.Request.Reset()
 	ctx.Response.Reset()
 
+	ctxPool.Put(ctx)
+}
+
+func (sc *serverConn) createStream(c net.Conn, frameType FrameType, strm *Stream) {
+	ctx := ctxPool.Get().(*fasthttp.RequestCtx)
 	ctx.Init2(c, sc.logger, false)
 
 	strm.origType = frameType
@@ -1883,6 +1893,19 @@ func (sc *serverConn) handleEndRequest(strm *Stream) {
 // handleStreams goroutine, which owns the HPACK encoder.
 func (sc *serverConn) writeResponse(strm *Stream) {
 	sc.applyEncTableSize()
+
+	if res := strm.ctx.LastTimeoutErrorResponse(); res != nil {
+		// same as fasthttp: the timed out handler may still use the ctx
+		// and its body pipe, so the timeout response goes out on a new ctx
+		// and the old ones are left to the GC
+		ctx := ctxPool.Get().(*fasthttp.RequestCtx)
+		ctx.Init2(sc.c, sc.logger, false)
+
+		res.CopyTo(&ctx.Response)
+
+		strm.body = nil
+		strm.ctx = ctx
+	}
 
 	ctx := strm.ctx
 

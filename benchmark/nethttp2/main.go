@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/lafriks/http2/benchmark/common"
-	"golang.org/x/net/http2"
 )
 
 func main() {
@@ -34,17 +33,8 @@ func main() {
 
 	srv.TLSConfig.Certificates = append(srv.TLSConfig.Certificates, cert)
 
-	err = http2.ConfigureServer(srv, &http2.Server{})
-	if err != nil {
-		panic(err)
-	}
-
-	ln, err := tls.Listen("tcp", ":8443", srv.TLSConfig)
-	if err != nil {
-		panic(err)
-	}
-
-	err = srv.Serve(ln)
+	// net/http serves HTTP/2 over TLS by itself
+	err = srv.ListenAndServeTLS("", "")
 	if err != nil {
 		panic(err)
 	}

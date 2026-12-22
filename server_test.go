@@ -3147,3 +3147,97 @@ func TestPingFloodClientNotReading(t *testing.T) {
 		t.Fatalf("server wedged instead of closing the connection: %v", err)
 	}
 }
+
+func TestTimeoutErrorResponse(t *testing.T) {
+	for _, streamed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streamed=%v", streamed), func(t *testing.T) {
+			s := &Server{
+				s: &fasthttp.Server{
+					StreamRequestBody: streamed,
+					Handler: func(ctx *fasthttp.RequestCtx) {
+						if string(ctx.Path()) == "/slow" {
+							ctx.TimeoutError("slow")
+							return
+						}
+
+						// a ctx that timed out must not serve another request
+						if ctx.LastTimeoutErrorResponse() != nil {
+							ctx.Error("reused", fasthttp.StatusInternalServerError)
+						}
+					},
+				},
+			}
+
+			c, ln := newClientConn(t, s)
+			defer ln.Close()
+			defer c.Close()
+
+			for _, tt := range []struct {
+				path   string
+				status int
+				body   string
+			}{
+				{"/slow", fasthttp.StatusRequestTimeout, "slow"},
+				{"/next", fasthttp.StatusOK, ""},
+				{"/slow", fasthttp.StatusRequestTimeout, "slow"},
+				{"/next", fasthttp.StatusOK, ""},
+			} {
+				req := fasthttp.AcquireRequest()
+				res := fasthttp.AcquireResponse()
+
+				req.Header.SetMethod(fasthttp.MethodPost)
+				req.SetRequestURI("https://localhost" + tt.path)
+				req.SetBodyString("payload")
+
+				doRequest(t, c, req, res)
+
+				if res.StatusCode() != tt.status || string(res.Body()) != tt.body {
+					t.Fatalf("%s: got %d %q, want %d %q", tt.path, res.StatusCode(), res.Body(), tt.status, tt.body)
+				}
+
+				fasthttp.ReleaseRequest(req)
+				fasthttp.ReleaseResponse(res)
+			}
+		})
+	}
+}
+
+func TestResponseCompletionCallback(t *testing.T) {
+	done := make(chan struct{}, 1)
+
+	s := &Server{
+		s: &fasthttp.Server{
+			Handler: func(ctx *fasthttp.RequestCtx) {
+				ctx.Response.SetBodyRaw([]byte("raw"))
+				ctx.Response.SetCompletionCallback(func() {
+					done <- struct{}{}
+				})
+			},
+		},
+	}
+
+	c, ln := newClientConn(t, s)
+	defer ln.Close()
+	defer c.Close()
+
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+
+	res := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(res)
+
+	req.SetRequestURI("https://localhost/")
+
+	doRequest(t, c, req, res)
+
+	if string(res.Body()) != "raw" {
+		t.Fatalf("got body %q", res.Body())
+	}
+
+	// the callback must not wait for the ctx to serve another request
+	select {
+	case <-done:
+	case <-time.After(time.Second * 5):
+		t.Fatal("the completion callback didn't run")
+	}
+}
