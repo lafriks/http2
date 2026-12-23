@@ -185,6 +185,7 @@ func (s *Server) ServeConn(c net.Conn) error {
 		maxHeaderListSize:   maxHeaderListSize,
 		errorHandler:        s.s.ErrorHandler,
 		writer:              make(chan *FrameHeader, 128),
+		writerDone:          make(chan struct{}),
 		reader:              make(chan *FrameHeader, 128),
 		maxRequestTime:      s.s.ReadTimeout,
 		maxIdleTime:         s.s.IdleTimeout,
@@ -209,6 +210,9 @@ func (s *Server) ServeConn(c net.Conn) error {
 	sc.currentWindow = sc.maxWindow
 
 	sc.st.Reset()
+	// the client's settings start from the protocol defaults and each
+	// SETTINGS frame only changes the parameters it carries
+	sc.clientS.Reset()
 	sc.st.SetMaxWindowSize(uint32(sc.maxWindow))
 	sc.st.SetMaxConcurrentStreams(uint32(s.cnf.MaxConcurrentStreams))
 	sc.st.SetMaxHeaderListSize(uint32(maxHeaderListSize))

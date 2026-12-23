@@ -132,6 +132,20 @@ func main() {
 }
 ```
 
+### Closing the client
+
+fasthttp has no close hook for a custom transport, so
+`HostClient.CloseIdleConnections` leaves the HTTP/2 connections running.
+Close them through the client behind the `HostClient`:
+
+```go
+if cl := http2.ClientFrom(hc); cl != nil {
+    _ = cl.Close()
+}
+```
+
+A closed client can't be reused: `RoundTrip` returns `http2.ErrClientClosed`.
+
 ### Multi-host with fasthttp.Client
 
 `fasthttp.Client` can upgrade individual backends to HTTP/2 through its

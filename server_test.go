@@ -196,7 +196,7 @@ func TestMalformedRequestIsReset(t *testing.T) {
 	})
 	c.writeFrame(h1)
 
-	if err := writeData(c.bw, h1, []byte("xx")); err != nil {
+	if err := writeData(c.bw, h1, []byte("xx"), 1<<14); err != nil {
 		t.Fatal(err)
 	}
 	c.bw.Flush()
@@ -270,7 +270,7 @@ func TestServerResetToleratesInFlightFrames(t *testing.T) {
 	})
 	c.writeFrame(h1)
 
-	if err := writeData(c.bw, h1, body); err != nil {
+	if err := writeData(c.bw, h1, body, 1<<14); err != nil {
 		t.Fatal(err)
 	}
 	c.bw.Flush()
@@ -301,7 +301,7 @@ func TestServerResetToleratesInFlightFrames(t *testing.T) {
 	})
 	c.writeFrame(h2)
 
-	if err := writeData(c.bw, h2, body); err != nil {
+	if err := writeData(c.bw, h2, body, 1<<14); err != nil {
 		t.Fatal(err)
 	}
 	c.bw.Flush()
@@ -466,7 +466,7 @@ func TestRequestHeaderSizeLimit(t *testing.T) {
 
 			end := fr.Flags().Has(FlagEndStream)
 
-			if err := c.readStream(fr, &Ctx{Response: res}); err != nil {
+			if _, err := c.readStream(fr, &Ctx{Response: res}); err != nil {
 				t.Fatal(err)
 			}
 
@@ -663,7 +663,7 @@ func TestRequestBodySizeLimit(t *testing.T) {
 
 			end := fr.Flags().Has(FlagEndStream)
 
-			if err := c.readStream(fr, &Ctx{Response: res}); err != nil {
+			if _, err := c.readStream(fr, &Ctx{Response: res}); err != nil {
 				t.Fatal(err)
 			}
 
@@ -691,7 +691,7 @@ func TestRequestBodySizeLimit(t *testing.T) {
 		h := makeHeaders(id, c.enc, true, false, hs)
 		c.writeFrame(h)
 
-		if err := writeData(c.bw, h, body); err != nil {
+		if err := writeData(c.bw, h, body, 1<<14); err != nil {
 			t.Fatal(err)
 		}
 		c.bw.Flush()
@@ -810,7 +810,7 @@ func testIssue52(t *testing.T) {
 	c.writeFrame(h4)
 
 	for _, h := range []*FrameHeader{h1, h2} {
-		err = writeData(c.bw, h, msg)
+		err = writeData(c.bw, h, msg, 1<<14)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -972,7 +972,7 @@ func TestUploadReplenishesWindow(t *testing.T) {
 	go func() {
 		c.writeFrame(h1)
 
-		err := writeData(c.bw, h1, body)
+		err := writeData(c.bw, h1, body, 1<<14)
 		if err == nil {
 			err = c.bw.Flush()
 		}
@@ -1199,7 +1199,7 @@ func TestShutdownDrainsStreams(t *testing.T) {
 	c.writeFrame(h3)
 
 	// ...while the accepted stream is served before closing
-	if err := writeData(c.bw, h1, msg); err != nil {
+	if err := writeData(c.bw, h1, msg, 1<<14); err != nil {
 		t.Fatal(err)
 	}
 	c.bw.Flush()

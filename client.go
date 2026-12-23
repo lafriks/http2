@@ -3,6 +3,7 @@ package http2
 import (
 	"container/list"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,6 +65,32 @@ type Ctx struct {
 	bodySending   bool
 	finishPending bool
 	finishErr     error
+
+	// headerBlock gathers the response header block until END_HEADERS:
+	// only the whole block decodes. blockEndStream remembers END_STREAM
+	// from the HEADERS frame that opened it. Both belong to the readLoop.
+	headerBlock    []byte
+	blockEndStream bool
+
+	// mu is held by a connection loop while it works on Request or
+	// Response; done marks that the caller took them back.
+	mu   sync.Mutex
+	done bool
+}
+
+// acquire locks the Ctx for a connection loop to work on its Request or
+// Response. It reports false, without locking, once the caller took them
+// back.
+func (ctx *Ctx) acquire() bool {
+	ctx.mu.Lock()
+
+	if ctx.done {
+		ctx.mu.Unlock()
+
+		return false
+	}
+
+	return true
 }
 
 // resolve will resolve the context, meaning that provided an error,
@@ -83,8 +110,50 @@ type Client struct {
 
 	opts ClientOpts
 
-	lck   sync.Mutex
-	conns list.List
+	lck    sync.Mutex
+	conns  list.List
+	closed bool
+}
+
+// ErrClientClosed is returned by RoundTrip after the Client has been closed.
+var ErrClientClosed = errors.New("client is closed")
+
+// Close closes every connection the client holds and stops it from opening
+// new ones. Each connection runs a read and a write goroutine, so a client
+// that is dropped without being closed leaks them and the connection's
+// buffers.
+//
+// A closed Client cannot be reused.
+func (cl *Client) Close() error {
+	cl.lck.Lock()
+
+	if cl.closed {
+		cl.lck.Unlock()
+		return nil
+	}
+
+	cl.closed = true
+
+	conns := make([]*Conn, 0, cl.conns.Len())
+	for e := cl.conns.Front(); e != nil; e = e.Next() {
+		conns = append(conns, e.Value.(*Conn))
+	}
+
+	cl.conns.Init()
+
+	// closing a connection calls back into onConnectionDropped, which
+	// takes the lock
+	cl.lck.Unlock()
+
+	var err error
+
+	for _, c := range conns {
+		if cerr := c.Close(); cerr != nil && !errors.Is(cerr, io.EOF) && err == nil {
+			err = cerr
+		}
+	}
+
+	return err
 }
 
 func createClient(d *Dialer, opts ClientOpts) *Client {
@@ -101,6 +170,11 @@ func createClient(d *Dialer, opts ClientOpts) *Client {
 func (cl *Client) onConnectionDropped(c *Conn) {
 	cl.lck.Lock()
 	defer cl.lck.Unlock()
+
+	// no replacement for a connection that was closed on purpose
+	if cl.closed {
+		return
+	}
 
 	for e := cl.conns.Front(); e != nil; e = e.Next() {
 		if e.Value.(*Conn) == c {
@@ -127,38 +201,80 @@ func (cl *Client) createConn() (*Conn, *list.Element, error) {
 
 var ErrRequestCanceled = errors.New("request timed out")
 
-func (cl *Client) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Request, res *fasthttp.Response) (retry bool, err error) {
-	var c *Conn
-
+// pickConn returns a connection with room for another stream, dialing one
+// if none of the connections the client holds has any.
+func (cl *Client) pickConn() (*Conn, error) {
 	cl.lck.Lock()
+	defer cl.lck.Unlock()
 
+	if cl.closed {
+		return nil, ErrClientClosed
+	}
+
+	// walk what there is, dropping the closed connections, and dial at most
+	// one replacement: a server that advertises no concurrent streams must
+	// not keep the client dialing for ever
 	var next *list.Element
 
-	for e := cl.conns.Front(); c == nil; e = next {
-		if e != nil {
-			c = e.Value.(*Conn)
-		} else {
-			c, e, err = cl.createConn()
-			if err != nil {
-				return false, err
-			}
-		}
+	for e := cl.conns.Front(); e != nil; e = next {
+		next = e.Next()
 
-		// if we can't open a stream, then move on to the next one.
-		if !c.CanOpenStream() {
-			c = nil
-			next = e.Next()
-		}
+		c := e.Value.(*Conn)
 
-		// if the connection has been closed, then just remove the connection.
-		if c != nil && c.Closed() {
-			next = e.Next()
+		if c.Closed() {
 			cl.conns.Remove(e)
-			c = nil
+			continue
+		}
+
+		if c.CanOpenStream() {
+			return c, nil
 		}
 	}
 
-	cl.lck.Unlock()
+	c, _, err := cl.createConn()
+
+	return c, err
+}
+
+// roundTripAttempts bounds how many connections one request tries before
+// giving up. A retry only happens when the request never reached the wire.
+const roundTripAttempts = 4
+
+func (cl *Client) RoundTrip(_ *fasthttp.HostClient, req *fasthttp.Request, res *fasthttp.Response) (retry bool, err error) {
+	for attempt := 0; ; attempt++ {
+		err = cl.roundTripOnce(req, res)
+		if err == nil {
+			return false, nil
+		}
+
+		if !retryable(err) {
+			// ErrStreamRefused means the server didn't process the
+			// stream: fasthttp may retry it under its own policy
+			// (RetryIf/idempotency)
+			return errors.Is(err, ErrStreamRefused), err
+		}
+
+		// nothing went out, so the request can go on another connection
+		// whatever its method is: pickConn skips the connection that just
+		// turned it away
+		if attempt == roundTripAttempts-1 {
+			return true, err
+		}
+	}
+}
+
+// retryable reports whether the request definitely did not reach the server.
+func retryable(err error) bool {
+	return errors.Is(err, ErrConnectionClosed) ||
+		errors.Is(err, ErrNotAvailableStreams) ||
+		errors.Is(err, ErrNoMoreStreamIDs)
+}
+
+func (cl *Client) roundTripOnce(req *fasthttp.Request, res *fasthttp.Response) error {
+	c, err := cl.pickConn()
+	if err != nil {
+		return err
+	}
 
 	ch := make(chan error, 1)
 
@@ -187,14 +303,16 @@ func (cl *Client) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Request, res 
 		cancelTimer.Stop()
 	}
 
-	close(ch)
+	// the loops may still be part way through this request (a frame being
+	// read into the Response when the cancel timer fired, or a teardown):
+	// wait for them to let go and keep them from touching it again, as the
+	// caller reuses Request and Response as soon as this returns
+	ctx.mu.Lock()
+	ctx.done = true
+	ctx.mu.Unlock()
 
-	// requests that raced with a connection shutdown are safe to retry on
-	// another connection: ErrNotAvailableStreams was never written to the
-	// wire and ErrStreamRefused means the server didn't process the stream.
-	// fasthttp still applies its own retry policy (RetryIf/idempotency) on
-	// top of this.
-	retry = errors.Is(err, ErrNotAvailableStreams) || errors.Is(err, ErrStreamRefused)
+	// ch is never closed: the connection can still resolve this request
+	// after the return, and the send is non-blocking
 
-	return retry, err
+	return err
 }

@@ -34,6 +34,18 @@ func configureDialer(d *Dialer) {
 	tlsConfig.NextProtos = append(tlsConfig.NextProtos, "h2")
 }
 
+// ClientFrom returns the HTTP/2 client backing hc, or nil if hc has not been
+// configured for HTTP/2 by ConfigureClient.
+//
+// Use it to reach Client.Close and release the connections, which fasthttp
+// cannot do: its RoundTripper has no close hook, so
+// HostClient.CloseIdleConnections leaves HTTP/2 connections running.
+func ClientFrom(hc *fasthttp.HostClient) *Client {
+	cl, _ := hc.Transport.(*Client)
+
+	return cl
+}
+
 // ConfigureClient configures the fasthttp.HostClient to run over HTTP/2.
 //
 // It dials the host eagerly to negotiate HTTP/2 through TLS ALPN: it

@@ -128,6 +128,11 @@ func (rb *requestBody) addTrailer(k, v []byte) {
 // closeWithError ends the body: the handler still consumes the buffered
 // bytes, then its reads return err. The first error wins.
 func (rb *requestBody) closeWithError(err error) {
+	// a dispatched stream whose request was complete has no body pipe
+	if rb == nil {
+		return
+	}
+
 	rb.mu.Lock()
 	if rb.err == nil {
 		rb.err = err

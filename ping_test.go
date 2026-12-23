@@ -12,7 +12,7 @@ func TestReadIntTruncatedNoPanic(t *testing.T) {
 	}
 
 	for _, b := range cases {
-		rem, _ := readInt(7, b)
+		rem, _, _ := readInt(7, b)
 		if len(rem) > len(b) {
 			t.Fatalf("remaining slice grew: %d > %d", len(rem), len(b))
 		}

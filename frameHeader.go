@@ -242,11 +242,33 @@ func (f *FrameHeader) readFrom(br *bufio.Reader) (int64, error) {
 	return rn, f.fr.Deserialize(f)
 }
 
+// maxHeaderBlockFragment is the largest header block fragment WriteTo puts
+// in one frame: the smallest SETTINGS_MAX_FRAME_SIZE the protocol allows,
+// so every peer accepts it.
+const maxHeaderBlockFragment = 1 << 14
+
 // WriteTo writes frame to the Writer.
+//
+// A header block larger than a frame may be is written as a HEADERS or
+// PUSH_PROMISE frame carrying the first fragment, followed by CONTINUATION
+// frames carrying the rest (RFC 9113, section 6.10). Nothing may come
+// between them, so the caller has to hold whatever serializes the writes to
+// w for the whole call.
 //
 // This function returns FrameHeader bytes written and/or error.
 func (f *FrameHeader) WriteTo(w *bufio.Writer) (wb int64, err error) {
 	f.fr.Serialize(f)
+
+	// a padded block is left alone: cutting the payload up would move the
+	// padding into a CONTINUATION frame, where nothing marks it as padding
+	if (f.kind == FrameHeaders || f.kind == FramePushPromise) &&
+		!f.flags.Has(FlagPadded) && len(f.payload) > maxHeaderBlockFragment {
+		wb, err = f.writeContinuations(w)
+
+		f.severBorrowedPayload()
+
+		return wb, err
+	}
 
 	f.length = len(f.payload)
 	f.parseHeader(f.rawHeader[:])
@@ -260,6 +282,64 @@ func (f *FrameHeader) WriteTo(w *bufio.Writer) (wb int64, err error) {
 	}
 
 	f.severBorrowedPayload()
+
+	return wb, err
+}
+
+// writeContinuations writes an oversized header block as a HEADERS or
+// PUSH_PROMISE frame and the CONTINUATION frames that complete it.
+func (f *FrameHeader) writeContinuations(w *bufio.Writer) (wb int64, err error) {
+	payload := f.payload
+
+	// the opening frame keeps the flags that belong to the stream,
+	// END_STREAM among them, and gives up END_HEADERS: the block ends on
+	// the last CONTINUATION
+	endHeaders := f.flags.Has(FlagEndHeaders)
+
+	flags := f.flags
+	f.flags = flags &^ FlagEndHeaders
+	f.length = maxHeaderBlockFragment
+	f.parseHeader(f.rawHeader[:])
+	f.flags = flags
+
+	n, err := w.Write(f.rawHeader[:])
+	wb += int64(n)
+
+	if err == nil {
+		n, err = w.Write(payload[:maxHeaderBlockFragment])
+		wb += int64(n)
+	}
+
+	payload = payload[maxHeaderBlockFragment:]
+
+	var header [DefaultFrameSize]byte
+
+	for err == nil && len(payload) > 0 {
+		chunk := payload
+		if len(chunk) > maxHeaderBlockFragment {
+			chunk = chunk[:maxHeaderBlockFragment]
+		}
+
+		payload = payload[len(chunk):]
+
+		var contFlags FrameFlags
+		if len(payload) == 0 && endHeaders {
+			contFlags = FlagEndHeaders
+		}
+
+		http2utils.Uint24ToBytes(header[:3], uint32(len(chunk)))
+		header[3] = byte(FrameContinuation)
+		header[4] = byte(contFlags)
+		http2utils.Uint32ToBytes(header[5:], f.stream)
+
+		n, err = w.Write(header[:])
+		wb += int64(n)
+
+		if err == nil {
+			n, err = w.Write(chunk)
+			wb += int64(n)
+		}
+	}
 
 	return wb, err
 }

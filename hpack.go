@@ -37,6 +37,13 @@ type HPACK struct {
 	maxTableSize uint32
 	// maxTableSize coming from the settings frame
 	maxTableSizeSettings uint32
+
+	// pendingSizeUpdate is set when the maximum table size changed and the peer
+	// has not been told yet. Shrinking the table without saying so leaves the
+	// peer's decoder with entries we no longer have, which shows up later as a
+	// COMPRESSION_ERROR on a header that indexed one of them.
+	// https://tools.ietf.org/html/rfc7541#section-6.3
+	pendingSizeUpdate bool
 }
 
 func headerFieldsToString(hfs []*HeaderField, indexOffset int) string {
@@ -50,7 +57,7 @@ func headerFieldsToString(hfs []*HeaderField, indexOffset int) string {
 }
 
 var hpackPool = sync.Pool{
-	New: func() any {
+	New: func() interface{} {
 		return &HPACK{
 			maxTableSize:         defaultHeaderTableSize,
 			maxTableSizeSettings: defaultHeaderTableSize,
@@ -86,14 +93,25 @@ func (hp *HPACK) Reset() {
 	hp.releaseDynamic()
 	hp.maxTableSize = defaultHeaderTableSize
 	hp.maxTableSizeSettings = defaultHeaderTableSize
-	hp.DisableCompression = false
+	hp.pendingSizeUpdate = false
 	hp.DisableDynamicTable = false
+	hp.DisableCompression = false
 }
 
 // SetMaxTableSize sets the maximum dynamic table size.
+//
+// On an encoder the change is announced to the peer at the start of the next
+// header block, as the RFC requires.
 func (hp *HPACK) SetMaxTableSize(size uint32) {
+	if hp.maxTableSize == size && hp.maxTableSizeSettings == size {
+		return
+	}
+
 	hp.maxTableSizeSettings = size
 	hp.maxTableSize = size
+	hp.pendingSizeUpdate = true
+
+	hp.shrink()
 }
 
 // DynamicSize returns the size of the dynamic table.
@@ -103,7 +121,7 @@ func (hp *HPACK) DynamicSize() (n uint32) {
 	for _, hf := range hp.dynamic {
 		n += hf.Size()
 	}
-	return
+	return n
 }
 
 // add header field to the dynamic table.
@@ -159,7 +177,9 @@ func (hp *HPACK) peek(n uint64) *HeaderField {
 		index, table = nn, hp.dynamic
 	}
 
-	if index < 0 {
+	// n comes off the wire, so the computed index can land anywhere. Callers
+	// turn a nil result into a decoding error.
+	if index < 0 || index >= len(table) {
 		return nil
 	}
 
@@ -191,7 +211,7 @@ func (hp *HPACK) search(hf *HeaderField) (n uint64, fullMatch bool) {
 		}
 	}
 
-	return
+	return n, fullMatch
 }
 
 const (
@@ -200,10 +220,22 @@ const (
 	noIndexByte = 240 // 11110000
 )
 
+// bytePool holds scratch buffers for string coding. It stores pointers rather
+// than slices: putting a slice back boxes it into an interface, which is an
+// allocation on every header field.
 var bytePool = sync.Pool{
-	New: func() any {
-		return make([]byte, 512)
+	New: func() interface{} {
+		b := make([]byte, 128)
+		return &b
 	},
+}
+
+func acquireScratch() *[]byte {
+	return bytePool.Get().(*[]byte)
+}
+
+func releaseScratch(b *[]byte) {
+	bytePool.Put(b)
 }
 
 // Next reads and process the contents of `b`. If `b` contains a valid HTTP/2 header
@@ -212,10 +244,13 @@ var bytePool = sync.Pool{
 // This function returns the next byte slice that should be read.
 // `b` must be a valid payload coming from a Header frame.
 func (hp *HPACK) Next(hf *HeaderField, b []byte) ([]byte, error) {
-	return hp.nextField(hf, 0, 0, b)
+	return hp.nextField(hf, true, 0, b)
 }
 
-func (hp *HPACK) nextField(hf *HeaderField, headerBlockNum, fieldsProcessed int, b []byte) ([]byte, error) {
+// nextField decodes one header field. blockStart says whether b is the start
+// of a header block, which is the only place a dynamic table size update may
+// appear. A CONTINUATION carries on a block rather than starting one.
+func (hp *HPACK) nextField(hf *HeaderField, blockStart bool, fieldsProcessed int, b []byte) ([]byte, error) {
 	var (
 		n   uint64
 		c   byte
@@ -234,7 +269,10 @@ loop:
 	// The value must be indexed in the static or the dynamic table.
 	// https://httpwg.org/specs/rfc7541.html#indexed.header.representation
 	case c&indexByte == indexByte: // 1000 0000
-		b, n = readInt(7, b)
+		if b, n, err = readInt(7, b); err != nil {
+			return b, err
+		}
+
 		hf2 := hp.peek(n)
 		if hf2 == nil {
 			return b, NewError(FlowControlError, fmt.Sprintf("index field not found: %d. table:\n%s", n,
@@ -249,7 +287,9 @@ loop:
 	case c&literalByte == literalByte: // 0100 0000
 		// Reading key
 		if c != 64 { // Read key as index
-			b, n = readInt(6, b)
+			if b, n, err = readInt(6, b); err != nil {
+				return b, err
+			}
 
 			hf2 := hp.peek(n)
 			if hf2 == nil {
@@ -260,19 +300,23 @@ loop:
 			hf.SetKeyBytes(hf2.KeyBytes())
 		} else { // Read key literal string
 			b = b[1:]
-			dst := bytePool.Get().([]byte)
+			scratch := acquireScratch()
+			dst := *scratch
 
 			b, dst, err = readString(dst[:0], b)
 			if err == nil {
 				hf.SetKeyBytes(dst)
 			}
 
-			bytePool.Put(dst)
+			*scratch = dst
+			releaseScratch(scratch)
 		}
 
 		// Reading value
 		if err == nil {
 			if len(b) == 0 {
+				// The field is cut short: its value is in the bytes that have
+				// not arrived yet.
 				return b, ErrUnexpectedSize
 			}
 
@@ -280,7 +324,8 @@ loop:
 				b = b[1:]
 			}
 
-			dst := bytePool.Get().([]byte)
+			scratch := acquireScratch()
+			dst := *scratch
 
 			b, dst, err = readString(dst[:0], b)
 			if err == nil {
@@ -289,7 +334,8 @@ loop:
 				hp.addDynamic(hf)
 			}
 
-			bytePool.Put(dst)
+			*scratch = dst
+			releaseScratch(scratch)
 		}
 
 	// Literal Header Field Never Indexed.
@@ -304,7 +350,10 @@ loop:
 	case c&noIndexByte == 0: // 0000 0000
 		// Reading key
 		if c&15 != 0 { // Reading key as index
-			b, n = readInt(4, b)
+			if b, n, err = readInt(4, b); err != nil {
+				return b, err
+			}
+
 			hf2 := hp.peek(n)
 			if hf2 == nil {
 				return b, NewError(FlowControlError, fmt.Sprintf("non indexed field not found: %d. table:\n%s", n,
@@ -314,19 +363,23 @@ loop:
 			hf.SetKeyBytes(hf2.key)
 		} else { // Reading key as string literal
 			b = b[1:]
-			dst := bytePool.Get().([]byte)
+			scratch := acquireScratch()
+			dst := *scratch
 
 			b, dst, err = readString(dst[:0], b)
 			if err == nil {
 				hf.SetKeyBytes(dst)
 			}
 
-			bytePool.Put(dst)
+			*scratch = dst
+			releaseScratch(scratch)
 		}
 
 		// Reading value
 		if err == nil {
 			if len(b) == 0 {
+				// The field is cut short: its value is in the bytes that have
+				// not arrived yet.
 				return b, ErrUnexpectedSize
 			}
 
@@ -334,25 +387,31 @@ loop:
 				b = b[1:]
 			}
 
-			dst := bytePool.Get().([]byte)
+			scratch := acquireScratch()
+			dst := *scratch
 
 			b, dst, err = readString(dst[:0], b)
 			if err == nil {
 				hf.SetValueBytes(dst)
 			}
 
-			bytePool.Put(dst)
+			*scratch = dst
+			releaseScratch(scratch)
 		}
 
 	// Dynamic Table Size Update
 	// Changes the size of the dynamic table.
 	// https://tools.ietf.org/html/rfc7541#section-6.3
 	case c&32 == 32: // 001- ----
-		b, n = readInt(5, b)
-		// Dynamic table size
-		// update MUST occur at the beginning of the first header block
-		// following the change to the dynamic table size.
-		if headerBlockNum != 0 || fieldsProcessed > 0 {
+		if b, n, err = readInt(5, b); err != nil {
+			return b, err
+		}
+		// A dynamic table size update must be the first thing in a header
+		// block. The peer sends it in the first block after it changed the
+		// size, which is not necessarily the first block on the stream: a
+		// trailer block can carry one when the SETTINGS frame that prompted it
+		// arrived while the request headers were already in flight.
+		if !blockStart || fieldsProcessed > 0 {
 			return nil, ErrDynamicUpdate
 		}
 
@@ -370,35 +429,42 @@ loop:
 }
 
 // readInt reads int type from header field.
+//
+// A varint whose continuation bit is still set when the bytes run out returns
+// ErrUnexpectedSize, which the caller reads as "the rest is in a CONTINUATION
+// frame" rather than as a decoding failure. One that cannot fit in a uint64 is
+// a decoding failure and returns ErrIntOverflow.
 // https://tools.ietf.org/html/rfc7541#section-5.1
-func readInt(n int, b []byte) ([]byte, uint64) {
+func readInt(n int, b []byte) ([]byte, uint64, error) {
+	if len(b) == 0 {
+		return b, 0, ErrUnexpectedSize
+	}
+
 	// 1<<7 - 1 = 0111 1111
 	b0 := byte(1<<n - 1)
 	// if b[0] = 0111 1111 then continue reading the int
 	// if not, then we are done
 	// if b0 is 0011 1111, then b0&b[0] != b0 = false
 	if b0&b[0] != b0 {
-		return b[1:], uint64(b[0] & b0)
+		return b[1:], uint64(b[0] & b0), nil
 	}
 
 	nn := uint64(0)
-	i := 1
-	for i < len(b) {
-		nn |= uint64(b[i]&127) << ((i - 1) * 7)
-		if b[i]&128 != 128 {
-			// b[i] is the terminating byte, so it and everything
-			// before it have been consumed.
-			return b[i+1:], nn + uint64(b0)
+
+	for i := 1; i < len(b); i++ {
+		if shift := (i - 1) * 7; shift >= 64 {
+			return b, 0, ErrIntOverflow
+		} else {
+			nn |= uint64(b[i]&127) << shift
 		}
 
-		i++
+		if b[i]&128 != 128 {
+			return b[i+1:], nn + uint64(b0), nil
+		}
 	}
 
-	// The continuation bytes ran to the end of the buffer without a
-	// terminating byte, so the integer is truncated. Return an empty
-	// slice instead of slicing past the end; callers verify the
-	// remaining length and surface ErrUnexpectedSize.
-	return b[len(b):], nn + uint64(b0)
+	// The bytes ran out with the continuation bit still set.
+	return b, 0, ErrUnexpectedSize
 }
 
 // appendInt appends int type to header field excluding the last byte
@@ -442,12 +508,15 @@ func readString(dst, b []byte) ([]byte, []byte, error) {
 
 	mustDecode := b[0]&128 == 128 // huffman encoded
 
-	b, n = readInt(7, b)
+	b, n, err := readInt(7, b)
+	if err != nil {
+		return b, dst, err
+	}
+
 	if uint64(len(b)) < n {
 		return b, dst, ErrUnexpectedSize
 	}
 
-	var err error
 	if mustDecode {
 		dst, err = HuffmanDecode(dst, b[:n])
 	} else {
@@ -465,6 +534,7 @@ func readString(dst, b []byte) ([]byte, []byte, error) {
 
 var (
 	ErrUnexpectedSize            = errors.New("unexpected size")
+	ErrIntOverflow               = errors.New("integer in the header block does not fit in 64 bits")
 	ErrDynamicUpdate             = errors.New("dynamic update received after the first header block")
 	ErrDynamicUpdateMaxTableSize = errors.New("dynamic update is over the max table")
 )
@@ -472,12 +542,16 @@ var (
 // appendString writes bytes slice to dst and returns it.
 // https://tools.ietf.org/html/rfc7541#section-5.2
 func appendString(dst, src []byte, encode bool) []byte {
-	var b []byte
+	var (
+		b       []byte
+		scratch *[]byte
+	)
+
 	if !encode {
 		b = src
 	} else {
-		b = bytePool.Get().([]byte)
-		b = HuffmanEncode(b[:0], src)
+		scratch = acquireScratch()
+		b = HuffmanEncode((*scratch)[:0], src)
 	}
 	// TODO: Encode only if length is lower with the string encoded
 
@@ -492,7 +566,10 @@ func appendString(dst, src []byte, encode bool) []byte {
 	dst = append(dst, b...)
 
 	if encode {
-		bytePool.Put(b)
+		*scratch = b
+
+		releaseScratch(scratch)
+
 		dst[nn] |= 128 // setting H bit
 	}
 
@@ -512,6 +589,14 @@ func (hp *HPACK) AppendHeader(dst []byte, hf *HeaderField, store bool) []byte {
 		index     uint64
 		fullMatch bool
 	)
+
+	// A dynamic table size update has to be the first thing in the block that
+	// follows the change.
+	if hp.pendingSizeUpdate {
+		hp.pendingSizeUpdate = false
+
+		dst = appendInt(append(dst, 0x20), 5, uint64(hp.maxTableSize))
+	}
 
 	c = !hp.DisableCompression
 	bits = 6

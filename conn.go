@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,7 +84,8 @@ type Conn struct {
 	enc *HPACK
 	dec *HPACK
 
-	nextID uint32
+	// nextID is written by the writeLoop and read by CanOpenStream
+	nextID atomic.Uint32
 
 	// sendMu guards the send-side flow-control state: serverWindow,
 	// serverInitialWindow and every request's stream window delta
@@ -116,6 +116,9 @@ type Conn struct {
 	// serverMaxStreams mirrors serverS.maxStreams for CanOpenStream, which
 	// runs on caller goroutines while the readLoop rewrites serverS
 	serverMaxStreams atomic.Uint32
+	// serverMaxFrame mirrors the server's SETTINGS_MAX_FRAME_SIZE for the
+	// goroutines sending DATA
+	serverMaxFrame atomic.Uint32
 	// encTableSize carries a pending HPACK table size from the server's
 	// SETTINGS (read on the readLoop) to the writeLoop that owns the
 	// encoder; negative means nothing pending
@@ -126,7 +129,16 @@ type Conn struct {
 
 	reqQueued sync.Map
 
-	in  chan *Ctx
+	// strayBlock gathers the header block of a stream whose request is
+	// gone; it belongs to the readLoop
+	strayBlock []byte
+
+	in chan *Ctx
+	// inMu and inClosed stop Write from queueing requests once the
+	// writeLoop has drained the queue for the last time
+	inMu     sync.RWMutex
+	inClosed bool
+
 	out chan *FrameHeader
 	// bodyTasks hands streamed request bodies to an idle sender worker
 	// (see writeRequest): sequential uploads reuse a goroutine instead of
@@ -157,7 +169,6 @@ func NewConn(c net.Conn, opts ConnOpts) *Conn {
 		bw:                  bufio.NewWriterSize(c, maxFrameSize),
 		enc:                 AcquireHPACK(),
 		dec:                 AcquireHPACK(),
-		nextID:              1,
 		maxWindow:           1 << 20,
 		currentWindow:       1 << 20,
 		serverWindow:        65535,
@@ -173,6 +184,8 @@ func NewConn(c net.Conn, opts ConnOpts) *Conn {
 
 	nc.sendCond.L = &nc.sendMu
 	nc.encTableSize.Store(-1)
+	nc.nextID.Store(1)
+	nc.serverMaxFrame.Store(defaultDataFrameSize)
 
 	nc.current.SetMaxWindowSize(1 << 20)
 	nc.current.SetPush(false)
@@ -310,6 +323,7 @@ func (c *Conn) doHandshake() error {
 		if !st.IsAck() {
 			st.CopyTo(&c.serverS)
 			c.serverMaxStreams.Store(c.serverS.maxStreams)
+			c.serverMaxFrame.Store(max(c.serverS.MaxFrameSize(), defaultDataFrameSize))
 
 			c.sendMu.Lock()
 			c.serverInitialWindow = int64(c.serverS.MaxWindowSize())
@@ -355,8 +369,12 @@ func (c *Conn) setState(st connState) {
 // CanOpenStream returns whether the client will be able to open a new stream or not.
 //
 // A connection draining after a server GOAWAY can't open new streams.
+//
+// It also reports false once the stream identifiers of the connection have
+// run out, so the caller moves on to a new connection.
 func (c *Conn) CanOpenStream() bool {
 	return c.getState() == connStateOpen &&
+		c.nextID.Load() <= maxStreamID &&
 		c.openStreams.Load() < int32(c.serverMaxStreams.Load())
 }
 
@@ -372,7 +390,8 @@ func (c *Conn) Close() error {
 		return io.EOF
 	}
 
-	close(c.in)
+	// c.in stays open: Write may race with Close, and the writeLoop
+	// resolves what is still queued once closeCh ends it
 	close(c.closeCh)
 
 	// unblock the body senders waiting for window
@@ -408,8 +427,47 @@ func (c *Conn) Close() error {
 // Write queues the request to be sent to the server.
 //
 // Check if `c` has been previously closed before accessing this function.
+//
+// A request handed to a closed connection is resolved with the error that
+// closed it, or ErrConnectionClosed.
 func (c *Conn) Write(r *Ctx) {
-	c.in <- r
+	// inMu keeps the writeLoop's final drain from missing this request
+	c.inMu.RLock()
+	defer c.inMu.RUnlock()
+
+	if c.inClosed {
+		r.resolve(c.closeErr())
+
+		return
+	}
+
+	select {
+	case c.in <- r:
+	case <-c.closeCh:
+		r.resolve(c.closeErr())
+	}
+}
+
+// ErrConnectionClosed is returned for requests handed to a connection that
+// has already been closed.
+var ErrConnectionClosed = errors.New("connection is closed")
+
+// ErrNoMoreStreamIDs is returned once a connection has used up the stream
+// identifier space: the caller needs a new connection.
+var ErrNoMoreStreamIDs = errors.New("no more stream ids available on this connection")
+
+// maxStreamID is the largest stream identifier the protocol allows
+// (RFC 9113, section 5.1.1).
+const maxStreamID = uint32(1)<<31 - 1
+
+// closeErr returns the reason the connection ended, for resolving requests
+// that never made it onto the wire.
+func (c *Conn) closeErr() error {
+	if err := c.LastErr(); err != nil {
+		return err
+	}
+
+	return ErrConnectionClosed
 }
 
 var ErrStreamNotReady = errors.New("stream hasn't been created")
@@ -428,7 +486,21 @@ func (c *Conn) Cancel(ctx *Ctx) error {
 }
 
 func (c *Conn) cancel(ctx *Ctx) {
+	ctx.mu.Lock()
+
 	id := ctx.streamID.Load()
+	if id == 0 {
+		// not on the wire yet: there is no stream to reset, and the
+		// writeLoop skips the request from now on
+		ctx.done = true
+		ctx.mu.Unlock()
+
+		ctx.resolve(ErrRequestCanceled)
+
+		return
+	}
+
+	ctx.mu.Unlock()
 
 	h := AcquireFrameHeader()
 	h.SetStream(id)
@@ -499,6 +571,24 @@ func (c *Conn) writeLoop() {
 
 			return true
 		})
+
+		// the requests still queued never reached the wire. Close first:
+		// it releases the callers blocked in Write on a full queue, which
+		// hold inMu
+		_ = c.Close()
+
+		c.inMu.Lock()
+		c.inClosed = true
+		c.inMu.Unlock()
+
+		for {
+			select {
+			case r := <-c.in:
+				r.resolve(c.closeErr())
+			default:
+				return
+			}
+		}
 	}()
 
 	if c.pingInterval <= 0 {
@@ -511,16 +601,22 @@ func (c *Conn) writeLoop() {
 loop:
 	for {
 		select {
-		case ctx, ok := <-c.in: // sending requests
-			if !ok {
-				break loop
+		case <-c.closeCh:
+			break loop
+		case ctx := <-c.in: // sending requests
+			// a request canceled while it was queued is gone
+			if !ctx.acquire() {
+				continue
 			}
 
 			err := c.writeRequest(ctx)
+
+			ctx.mu.Unlock()
+
 			if err != nil {
 				c.resolveCtx(ctx, err)
 
-				if errors.Is(err, ErrNotAvailableStreams) {
+				if errors.Is(err, ErrNotAvailableStreams) || errors.Is(err, ErrNoMoreStreamIDs) {
 					continue
 				}
 
@@ -607,6 +703,28 @@ func (c *Conn) resolveCtx(r *Ctx, err error) {
 func (c *Conn) readLoop() {
 	defer func() { _ = c.Close() }()
 
+	// this goroutine parses whatever the server sends: a panic here must
+	// fail the in-flight requests, not take the process down
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+
+		err, ok := r.(error)
+		if !ok {
+			err = fmt.Errorf("%v", r)
+		}
+
+		c.setLastErr(err)
+
+		c.reqQueued.Range(func(_, v any) bool {
+			c.resolveCtx(v.(*Ctx), err)
+
+			return true
+		})
+	}()
+
 	for {
 		fr, err := c.readNext()
 		if err != nil {
@@ -614,22 +732,42 @@ func (c *Conn) readLoop() {
 			break
 		}
 
-		// TODO: panic otherwise?
-		if ri, ok := c.reqQueued.Load(fr.Stream()); ok {
+		// SETTINGS_ENABLE_PUSH is advertised as 0, so a promise is a
+		// connection error (RFC 9113, section 6.6): ignoring the frame
+		// would leave the server holding a stream nobody reads
+		if fr.Type() == FramePushPromise {
+			c.setLastErr(NewGoAwayError(ProtocolError, "server pushed with push disabled"))
+			ReleaseFrameHeader(fr)
+
+			break
+		}
+
+		ri, ok := c.reqQueued.Load(fr.Stream())
+		if ok && !ri.(*Ctx).acquire() {
+			// the caller took the request back (a cancel or a teardown
+			// resolved it): drop the stream, and let what it gathered
+			// of a header block be decoded as a stray one
 			r := ri.(*Ctx)
 
-			err := c.readStream(fr, r)
+			c.finish(r, fr.Stream(), ErrRequestCanceled)
+			c.strayBlock = append(c.strayBlock[:0], r.headerBlock...)
+
+			ok = false
+		}
+
+		if ok {
+			r := ri.(*Ctx)
+
+			endStream, err := c.readStream(fr, r)
+
+			r.mu.Unlock()
+
 			if err == nil {
-				if fr.Flags().Has(FlagEndStream) {
+				if endStream {
 					c.finish(r, fr.Stream(), nil)
 				}
 			} else {
 				c.finish(r, fr.Stream(), err)
-
-				// refusals are an expected part of a server shutdown
-				if !errors.Is(err, ErrStreamRefused) {
-					fmt.Fprintf(os.Stderr, "%s. payload=%v\n", err, fr.payload)
-				}
 
 				if errors.Is(err, FlowControlError) {
 					break
@@ -641,10 +779,46 @@ func (c *Conn) readLoop() {
 					break
 				}
 			}
+		} else if h, ok := fr.Body().(FrameWithHeaders); ok {
+			// the request is gone (canceled or timed out), but HPACK is
+			// connection state: the server indexed the fields of this
+			// block, so it's decoded and dropped to keep the tables in
+			// step
+			c.strayBlock = append(c.strayBlock, h.Headers()...)
+
+			if fr.Flags().Has(FlagEndHeaders) {
+				err := c.discardHeaderBlock(c.strayBlock)
+				c.strayBlock = c.strayBlock[:0]
+
+				if err != nil {
+					c.setLastErr(err)
+					ReleaseFrameHeader(fr)
+
+					break
+				}
+			}
 		}
 
 		ReleaseFrameHeader(fr)
 	}
+}
+
+// discardHeaderBlock decodes a header block for its effect on the dynamic
+// table only.
+func (c *Conn) discardHeaderBlock(b []byte) error {
+	hf := AcquireHeaderField()
+	defer ReleaseHeaderField(hf)
+
+	var err error
+
+	for len(b) > 0 {
+		b, err = c.dec.Next(hf, b)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (c *Conn) writeRequest(ctx *Ctx) error {
@@ -676,8 +850,12 @@ func (c *Conn) writeRequest(ctx *Ctx) error {
 		enc.SetMaxTableSize(uint32(v))
 	}
 
-	id := c.nextID
-	c.nextID += 2
+	id := c.nextID.Load()
+	if id > maxStreamID {
+		return ErrNoMoreStreamIDs
+	}
+
+	c.nextID.Store(id + 2)
 
 	fr := AcquireFrameHeader()
 	defer ReleaseFrameHeader(fr)
@@ -738,7 +916,7 @@ func (c *Conn) writeRequest(ctx *Ctx) error {
 			// release headers bc it's going to get replaced by the data frame
 			ReleaseFrame(h)
 
-			err = writeData(c.bw, fr, body)
+			err = writeData(c.bw, fr, body, int(c.serverMaxFrame.Load()))
 		} else {
 			// the body goes out through its own goroutine, paced by the
 			// server's flow-control windows; DATA frames travel through
@@ -778,8 +956,7 @@ func (c *Conn) writeRequest(ctx *Ctx) error {
 	return err
 }
 
-func writeData(bw *bufio.Writer, fh *FrameHeader, body []byte) (err error) {
-	step := 1 << 14
+func writeData(bw *bufio.Writer, fh *FrameHeader, body []byte, step int) (err error) {
 
 	data := AcquireFrame(FrameData).(*Data)
 	fh.SetBody(data)
@@ -882,7 +1059,7 @@ func (c *Conn) refundSendWindow(ctx *Ctx, n int64) {
 
 // abortRequestBody resets a stream whose request body won't be completed,
 // so the server doesn't wait on it.
-func (c *Conn) abortRequestBody(id uint32) {
+func (c *Conn) abortRequestBody(id uint32, code ErrorCode) {
 	if c.Closed() {
 		return
 	}
@@ -891,7 +1068,7 @@ func (c *Conn) abortRequestBody(id uint32) {
 	fr.SetStream(id)
 
 	rst := AcquireFrame(FrameResetStream).(*RstStream)
-	rst.SetCode(NoError)
+	rst.SetCode(code)
 	fr.SetBody(rst)
 
 	select {
@@ -942,6 +1119,10 @@ func (c *Conn) sendRequestBody(ctx *Ctx, id uint32) {
 	// the sender owns ctx.Request until it exits: deliver the resolution
 	// that arrived in the meantime only after letting go
 	defer func() {
+		// fasthttp closes a streamed body once it has written it over
+		// HTTP/1: do the same, or the file or pipe behind it stays open
+		_ = ctx.Request.CloseBodyStream()
+
 		c.sendMu.Lock()
 		ctx.bodySending = false
 		pending, err := ctx.finishPending, ctx.finishErr
@@ -975,7 +1156,13 @@ func (c *Conn) sendRequestBody(ctx *Ctx, id uint32) {
 	}
 
 	for {
-		want := int64(1 << 14) // max frame size 16384
+		// DATA frames go up to the server's SETTINGS_MAX_FRAME_SIZE; a
+		// streamed body is read through buf
+		want := int64(c.serverMaxFrame.Load())
+		if reader != nil && want > int64(len(buf)) {
+			want = int64(len(buf))
+		}
+
 		if reader == nil {
 			if int64(len(body)) < want {
 				want = int64(len(body))
@@ -991,7 +1178,7 @@ func (c *Conn) sendRequestBody(ctx *Ctx, id uint32) {
 				// the request already ended (an early response, a
 				// cancel or the connection going away): the server
 				// must not keep waiting for the body
-				c.abortRequestBody(id)
+				c.abortRequestBody(id, NoError)
 				return
 			}
 		}
@@ -1025,7 +1212,7 @@ func (c *Conn) sendRequestBody(ctx *Ctx, id uint32) {
 			if err != nil && !errors.Is(err, io.EOF) {
 				// the body source failed: the server must not take the
 				// upload as complete, and the caller must know
-				c.abortRequestBody(id)
+				c.abortRequestBody(id, InternalError)
 				c.finish(ctx, id, err)
 
 				return
@@ -1064,6 +1251,14 @@ loop:
 	for err == nil {
 		fr, err = ReadFrameFrom(c.br)
 		if err != nil {
+			// frames of unknown type are ignored and discarded (RFC 9113,
+			// section 4.1); the reader already skipped the payload
+			if errors.Is(err, ErrUnknownFrameType) {
+				err = nil
+
+				continue
+			}
+
 			break
 		}
 
@@ -1141,8 +1336,9 @@ func (c *Conn) writePing() error {
 }
 
 func (c *Conn) handleSettings(st *Settings) {
-	st.CopyTo(&c.serverS)
+	st.MergeTo(&c.serverS)
 	c.serverMaxStreams.Store(c.serverS.maxStreams)
+	c.serverMaxFrame.Store(max(c.serverS.MaxFrameSize(), defaultDataFrameSize))
 
 	// a changed INITIAL_WINDOW_SIZE applies to every stream, the open
 	// ones retroactively (RFC 9113, section 6.9.2): the send windows
@@ -1189,13 +1385,36 @@ func (c *Conn) handlePing(ping *Ping) {
 // to retry it even if it's not idempotent (RFC 9113, section 8.7).
 var ErrStreamRefused = errors.New("stream refused by the server")
 
-func (c *Conn) readStream(fr *FrameHeader, ctx *Ctx) (err error) {
+func (c *Conn) readStream(fr *FrameHeader, ctx *Ctx) (endStream bool, err error) {
 	res := ctx.Response
 
 	switch fr.Type() {
 	case FrameHeaders, FrameContinuation:
-		h := fr.Body().(FrameWithHeaders)
-		err = c.readHeader(h.Headers(), res)
+		// only the whole block decodes: a frame boundary can cut a field in
+		// half, which happens to any block over SETTINGS_MAX_FRAME_SIZE,
+		// and decoding a fragment on its own would leave the decoder out
+		// of step with the server's encoder (RFC 9113, section 6.10)
+		ctx.headerBlock = append(ctx.headerBlock, fr.Body().(FrameWithHeaders).Headers()...)
+
+		if fr.Flags().Has(FlagEndStream) {
+			ctx.blockEndStream = true
+		}
+
+		if !fr.Flags().Has(FlagEndHeaders) {
+			return false, nil
+		}
+
+		err = c.readHeader(ctx.headerBlock, res)
+		ctx.headerBlock = ctx.headerBlock[:0]
+
+		if err != nil {
+			return false, err
+		}
+
+		endStream = ctx.blockEndStream
+		ctx.blockEndStream = false
+
+		return endStream, nil
 	case FrameResetStream:
 		rst := fr.Body().(*RstStream)
 		if rst.Code() == RefusedStreamError {
@@ -1234,7 +1453,11 @@ func (c *Conn) readStream(fr *FrameHeader, ctx *Ctx) (err error) {
 		}
 	}
 
-	return
+	if err != nil {
+		return false, err
+	}
+
+	return fr.Flags().Has(FlagEndStream), nil
 }
 
 func (c *Conn) updateWindow(streamID uint32, size int) {
@@ -1257,31 +1480,77 @@ func (c *Conn) readHeader(b []byte, res *fasthttp.Response) error {
 
 	dec := c.dec
 
+	var (
+		regularSeen bool
+		// fieldErr is the first thing wrong with the block. The response
+		// is rejected on it, but only after the whole block went through
+		// the decoder: the server's encoder indexed every field, so
+		// stopping halfway would leave the dynamic table out of step for
+		// the life of the connection (RFC 7541, section 4.1).
+		fieldErr error
+	)
+
 	for len(b) > 0 {
 		b, err = dec.Next(hf, b)
 		if err != nil {
+			// no carrying on from a decoding error: the table is already
+			// out of step
 			return err
 		}
 
-		if hf.IsPseudo() {
-			if hf.KeyBytes()[1] == 's' { // status
-				n, err := fasthttp.ParseUint(hf.ValueBytes())
-				if err != nil {
-					return err
-				}
-
-				res.SetStatusCode(n)
-				continue
-			}
+		if fieldErr != nil {
+			continue
 		}
 
-		if bytes.Equal(hf.KeyBytes(), StringContentLength) {
-			n, _ := fasthttp.ParseUint(hf.ValueBytes())
-			res.Header.SetContentLength(n)
-		} else {
-			res.Header.AddBytesKV(hf.KeyBytes(), hf.ValueBytes())
+		k := hf.KeyBytes()
+
+		// a response carries exactly one pseudo-header field, :status, and
+		// it comes before any regular field (RFC 9113, section 8.3.2)
+		if hf.IsPseudo() {
+			switch {
+			case regularSeen:
+				fieldErr = errPseudoAfterRegular
+			case !bytes.Equal(k, StringStatus):
+				fieldErr = fmt.Errorf("invalid response pseudo-header %q", k)
+			default:
+				n, perr := fasthttp.ParseUint(hf.ValueBytes())
+				if perr != nil || n < 100 || n > 999 {
+					fieldErr = errInvalidStatus
+				} else {
+					res.SetStatusCode(n)
+				}
+			}
+
+			continue
+		}
+
+		regularSeen = true
+
+		switch {
+		case bytes.ContainsFunc(k, func(r rune) bool { return r >= 'A' && r <= 'Z' }):
+			// field names are lowercase in HTTP/2 (RFC 9113, section 8.2.1)
+			fieldErr = errUpperCaseHeader
+		case isConnectionSpecificField(k):
+			fieldErr = errConnectionSpecific
+		case bytes.Equal(k, StringContentLength):
+			n, perr := fasthttp.ParseUint(hf.ValueBytes())
+			if perr != nil {
+				fieldErr = errInvalidContentLength
+			} else {
+				res.Header.SetContentLength(n)
+			}
+		default:
+			res.Header.AddBytesKV(k, hf.ValueBytes())
 		}
 	}
 
-	return nil
+	return fieldErr
 }
+
+var (
+	errPseudoAfterRegular   = errors.New("pseudo-header field after regular header field")
+	errInvalidStatus        = errors.New("invalid :status pseudo-header")
+	errUpperCaseHeader      = errors.New("header field name contains uppercase characters")
+	errConnectionSpecific   = errors.New("connection-specific header field")
+	errInvalidContentLength = errors.New("invalid content-length")
+)

@@ -108,7 +108,11 @@ type serverConn struct {
 	currentWindow int32
 
 	writer chan *FrameHeader
-	reader chan *FrameHeader
+	// writerDone ends the writeLoop. writer itself is never closed: the
+	// ping and idle timers queue frames from their own goroutines, and a
+	// send racing the close would panic
+	writerDone chan struct{}
+	reader     chan *FrameHeader
 
 	state atomic.Int32
 	// closeRef stores the last stream that was valid before sending a GOAWAY.
@@ -160,6 +164,12 @@ type serverConn struct {
 
 	st      Settings
 	clientS Settings
+
+	// refusedID is the stream whose header block is being decoded only to
+	// be dropped (see discardHeaderBlock), and refusedBytes holds the field
+	// its last frame cut in half
+	refusedID    uint32
+	refusedBytes []byte
 
 	// pingTimer
 	pingTimer       *time.Timer
@@ -233,7 +243,9 @@ func (sc *serverConn) Serve() error {
 	// goroutines: they and the timer callback read sc.pingTimer, so a
 	// later assignment would be a data race
 	if sc.pingInterval > 0 {
-		sc.pingTimer = time.AfterFunc(sc.pingInterval, sc.sendPingAndSchedule)
+		// armed only once assigned: the callback reads sc.pingTimer
+		sc.pingTimer = time.AfterFunc(time.Hour, sc.sendPingAndSchedule)
+		sc.pingTimer.Reset(sc.pingInterval)
 	}
 
 	if sc.maxIdleTime > 0 {
@@ -261,9 +273,9 @@ func (sc *serverConn) Serve() error {
 		if sc.pingTimer != nil {
 			sc.pingTimer.Stop()
 		}
-		// close the writer here to ensure that no pending requests
-		// are writing to a closed channel
-		close(sc.writer)
+		// nothing dispatches frames anymore: the writeLoop writes out
+		// what is queued and ends
+		close(sc.writerDone)
 		// handleStreams was the only dispatcher: closing the task channel
 		// releases the parked handler workers
 		close(sc.handlerTasks)
@@ -313,13 +325,13 @@ func (sc *serverConn) close() {
 var closeConnSentinel = &FrameHeader{}
 
 func (sc *serverConn) writeFrame(fr *FrameHeader) {
-	defer func() {
-		if err := recover(); err != nil {
-			sc.logger.Printf("Serve panicked: %s:\n%s\n", err, debug.Stack())
+	select {
+	case sc.writer <- fr:
+	case <-sc.writerDone:
+		if fr != closeConnSentinel {
+			ReleaseFrameHeader(fr)
 		}
-	}()
-
-	sc.writer <- fr
+	}
 }
 
 // tryWriteFrame queues fr without blocking and reports whether it fit.
@@ -329,12 +341,6 @@ func (sc *serverConn) writeFrame(fr *FrameHeader) {
 // on the readLoop and the connection teardown — use this instead of
 // writeFrame so the stall can't spread to them.
 func (sc *serverConn) tryWriteFrame(fr *FrameHeader) (ok bool) {
-	defer func() {
-		if err := recover(); err != nil {
-			sc.logger.Printf("Serve panicked: %s:\n%s\n", err, debug.Stack())
-		}
-	}()
-
 	select {
 	case sc.writer <- fr:
 		return true
@@ -435,7 +441,9 @@ func (sc *serverConn) readLoop() (err error) {
 	pingLim := newRatelim() // PING flood token bucket
 
 	for err == nil {
-		fr, err = ReadFrameFromWithSize(sc.br, sc.clientS.frameSize)
+		// incoming frames are bound by the SETTINGS_MAX_FRAME_SIZE this
+		// server advertised, not by the client's (RFC 9113, section 4.2)
+		fr, err = ReadFrameFromWithSize(sc.br, sc.st.frameSize)
 		if err != nil {
 			if errors.Is(err, ErrUnknownFrameType) {
 				// RFC 9113 (section 4.1): frames of unknown type MUST be
@@ -553,6 +561,11 @@ func (sc *serverConn) handleStreams() {
 	var strms Streams
 	var reqTimerArmed bool
 	var openStreams int
+	// orphanHandlers counts the handlers still running for streams that
+	// closed meanwhile (a client reset): they count against the stream
+	// limit, or a client could run unbounded handlers by resetting each
+	// request right after sending it
+	var orphanHandlers int
 
 	rstLim := newRatelim() // rapid-reset token bucket
 
@@ -620,6 +633,8 @@ func (sc *serverConn) handleStreams() {
 			// the handler is still running and owns the ctx: end its
 			// body pipe and let the handlerDone case do the recycling
 			strm.body.closeWithError(io.ErrUnexpectedEOF)
+
+			orphanHandlers++
 		} else {
 			releaseStreamBody(strm)
 			releaseCtx(strm.ctx)
@@ -736,6 +751,8 @@ loop:
 				// closeStream already did the accounting and ended the
 				// body pipe, only the recycling waited for the handler
 				// to let go of the ctx; a timed out handler never does
+				orphanHandlers--
+
 				if strm.ctx.LastTimeoutErrorResponse() == nil {
 					releaseStreamBody(strm)
 					releaseCtx(strm.ctx)
@@ -911,6 +928,13 @@ loop:
 						if fr.Type() == FrameData {
 							sc.applyDataFlowControl(fr, false)
 						}
+
+						if err := sc.discardHeaderBlock(fr); err != nil {
+							sc.writeError(nil, err)
+							sc.writeFrame(closeConnSentinel)
+
+							break loop
+						}
 					case fr.Type() == FramePriority,
 						fr.Type() == FrameResetStream,
 						fr.Type() == FrameWindowUpdate:
@@ -932,7 +956,7 @@ loop:
 
 				// if the client has more open streams than the maximum allowed OR
 				//   the connection is closing, then refuse the stream
-				if openStreams >= int(sc.st.maxStreams) || isClosing {
+				if openStreams+orphanHandlers >= int(sc.st.maxStreams) || isClosing {
 					if sc.debug {
 						if isClosing {
 							sc.logger.Printf("Closing the connection. Rejecting stream %d\n", fr.Stream())
@@ -946,6 +970,13 @@ loop:
 					// remember the refusal: frames for this stream may
 					// already be in flight and must be ignored
 					rememberClosed(fr.Stream(), true)
+
+					if err := sc.discardHeaderBlock(fr); err != nil {
+						sc.writeError(nil, err)
+						sc.writeFrame(closeConnSentinel)
+
+						break loop
+					}
 
 					continue
 				}
@@ -1030,6 +1061,14 @@ loop:
 			if err := sc.handleFrame(strm, fr); err != nil {
 				sc.writeError(strm, err)
 				strm.SetState(StreamStateClosed)
+
+				// a connection error ends the connection once its GOAWAY
+				// is out (RFC 9113, section 5.4.1): draining instead would
+				// keep serving a peer that broke the protocol
+				if h2err := (Error{}); errors.As(err, &h2err) && h2err.frameType == FrameGoAway {
+					sc.writeFrame(closeConnSentinel)
+					break loop
+				}
 			}
 
 			handleState(fr, strm)
@@ -1065,8 +1104,8 @@ loop:
 				case StreamStateHalfClosed:
 					if strm.dispatched {
 						// the request is complete: signal EOF to the
-						// handler; the response follows through
-						// handlerDone
+						// handler reading the body; the response follows
+						// through handlerDone
 						strm.body.closeWithError(io.EOF)
 						break
 					}
@@ -1080,8 +1119,17 @@ loop:
 						break
 					}
 
-					sc.handleEndRequest(strm)
-					finishResponse(strm)
+					if strm.tooLargeBody || strm.tooLargeHeaders {
+						// answered by the server itself
+						sc.handleEndRequest(strm)
+						finishResponse(strm)
+
+						break
+					}
+
+					// the handler runs on a worker: a slow one must not
+					// hold back the other streams of the connection
+					sc.dispatchStream(strm)
 				case StreamStateClosed:
 					closeStream(strm)
 				default:
@@ -1222,6 +1270,13 @@ func (sc *serverConn) writeGoAway(strm uint32, code ErrorCode, message string) {
 func (sc *serverConn) writeError(strm *Stream, err error) {
 	streamErr := Error{}
 	if !errors.As(err, &streamErr) {
+		// without a stream there is nothing to reset: only the
+		// connection error path is left
+		if strm == nil {
+			sc.writeGoAway(0, InternalError, err.Error())
+			return
+		}
+
 		strm.resetByServer = true
 		sc.writeReset(strm.ID(), InternalError)
 		strm.SetState(StreamStateClosed)
@@ -1236,6 +1291,11 @@ func (sc *serverConn) writeError(strm *Stream, err error) {
 			sc.writeGoAway(strm.ID(), streamErr.Code(), streamErr.Error())
 		}
 	case FrameResetStream:
+		if strm == nil {
+			sc.writeGoAway(0, streamErr.Code(), streamErr.Error())
+			return
+		}
+
 		strm.resetByServer = true
 		sc.writeReset(strm.ID(), streamErr.Code())
 	}
@@ -1466,6 +1526,66 @@ func (sc *serverConn) handleFrame(strm *Stream, fr *FrameHeader) error {
 	return err
 }
 
+// discardHeaderBlock feeds the header block of a refused or reset stream to
+// the decoder and keeps none of it.
+//
+// HPACK is connection state, not stream state: the peer's encoder has
+// indexed every field of the block by the time the frame arrives, so a
+// block that is never decoded leaves the dynamic table short of the peer's
+// for the rest of the connection. Refusing a stream is the ordinary answer
+// to a client over SETTINGS_MAX_CONCURRENT_STREAMS, so this path is reached
+// on healthy connections (RFC 7541, section 4.1).
+func (sc *serverConn) discardHeaderBlock(fr *FrameHeader) error {
+	body, ok := fr.Body().(FrameWithHeaders)
+	if !ok {
+		return nil
+	}
+
+	// a block belongs to one stream from HEADERS through END_HEADERS
+	if sc.refusedID != fr.Stream() {
+		sc.refusedID = fr.Stream()
+		sc.refusedBytes = sc.refusedBytes[:0]
+	}
+
+	blockStart := fr.Type() != FrameContinuation && len(sc.refusedBytes) == 0
+
+	b := append(sc.refusedBytes, body.Headers()...)
+	sc.refusedBytes = b[:0]
+
+	hf := AcquireHeaderField()
+	defer ReleaseHeaderField(hf)
+
+	fieldsProcessed := 0
+
+	for len(b) > 0 {
+		pb := b
+
+		var err error
+
+		b, err = sc.dec.nextField(hf, blockStart, fieldsProcessed, b)
+		if err != nil {
+			// a field running past the bytes in hand is only legal while
+			// more of the block is still coming
+			if errors.Is(err, ErrUnexpectedSize) && len(pb) > 0 && !fr.Flags().Has(FlagEndHeaders) {
+				sc.refusedBytes = append(sc.refusedBytes, pb...)
+
+				return nil
+			}
+
+			return NewGoAwayError(CompressionError, err.Error())
+		}
+
+		fieldsProcessed++
+	}
+
+	if fr.Flags().Has(FlagEndHeaders) {
+		sc.refusedID = 0
+		sc.refusedBytes = sc.refusedBytes[:0]
+	}
+
+	return nil
+}
+
 func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	if fr.Type() == FrameHeaders && strm.headersFinished {
 		// a HEADERS frame after the request headers starts the trailer
@@ -1513,7 +1633,7 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	for len(b) > 0 {
 		pb := b
 
-		b, err = sc.dec.nextField(hf, strm.headerBlockNum, fieldsProcessed, b)
+		b, err = sc.dec.nextField(hf, fr.Type() == FrameHeaders, fieldsProcessed, b)
 		if err != nil {
 			if errors.Is(err, ErrUnexpectedSize) && len(pb) > 0 {
 				err = nil
@@ -1792,20 +1912,25 @@ func (sc *serverConn) verifyState(strm *Stream, fr *FrameHeader) error {
 	return nil
 }
 
-// dispatchStream starts the handler of a stream whose body is still in
-// flight (Server.StreamRequestBody): the handler reads the body from a
-// pipe the frame loop feeds, and the response is written once the handler
-// comes back through handlerDone.
+// dispatchStream starts the handler of a stream on a worker, so the frame
+// loop keeps serving the other streams of the connection meanwhile; the
+// response is written once the handler comes back through handlerDone.
+//
+// A stream whose body is still in flight (Server.StreamRequestBody) gets a
+// pipe the frame loop feeds and the handler reads the body from.
 func (sc *serverConn) dispatchStream(strm *Stream) {
 	strm.dispatched = true
-	strm.body = acquireRequestBody(sc, strm.ID(), &strm.ctx.Request)
 
 	ctx := strm.ctx
 	ctx.Request.Header.SetProtocolBytes(StringHTTP2)
-	ctx.Request.SetBodyStream(strm.body, int(strm.expectedContentLength))
+
+	if strm.State() != StreamStateHalfClosed {
+		strm.body = acquireRequestBody(sc, strm.ID(), &strm.ctx.Request)
+		ctx.Request.SetBodyStream(strm.body, int(strm.expectedContentLength))
+	}
 
 	if sc.debug {
-		sc.logger.Printf("Stream %d dispatched with the body in flight\n", strm.ID())
+		sc.logger.Printf("Stream %d dispatched\n", strm.ID())
 	}
 
 	// hand the stream to a parked worker; only when none is idle does a
@@ -1881,8 +2006,6 @@ func (sc *serverConn) handleEndRequest(strm *Stream) {
 		} else {
 			ctx.Error(fasthttp.ErrBodyTooLarge.Error(), fasthttp.StatusRequestEntityTooLarge)
 		}
-	default:
-		sc.h(ctx)
 	}
 
 	sc.writeResponse(strm)
@@ -2094,7 +2217,21 @@ func (sc *serverConn) sendPingAndSchedule() {
 func (sc *serverConn) writeLoop() {
 	buffered := 0
 
-	for fr := range sc.writer {
+	for {
+		var fr *FrameHeader
+
+		select {
+		case fr = <-sc.writer:
+		case <-sc.writerDone:
+			// write out what is still queued, a GOAWAY on the way out
+			// among it
+			select {
+			case fr = <-sc.writer:
+			default:
+				return
+			}
+		}
+
 		if fr == closeConnSentinel {
 			_ = sc.bw.Flush()
 			_ = sc.c.Close()
@@ -2128,19 +2265,22 @@ func (sc *serverConn) writeLoop() {
 			// writer nobody consumes anymore
 			_ = sc.c.Close()
 
-			for fr := range sc.writer {
-				if fr != closeConnSentinel {
-					ReleaseFrameHeader(fr)
+			for {
+				select {
+				case fr := <-sc.writer:
+					if fr != closeConnSentinel {
+						ReleaseFrameHeader(fr)
+					}
+				case <-sc.writerDone:
+					return
 				}
 			}
-
-			return
 		}
 	}
 }
 
 func (sc *serverConn) handleSettings(st *Settings) {
-	st.CopyTo(&sc.clientS)
+	st.MergeTo(&sc.clientS)
 
 	// the HPACK encoder belongs to the handleStreams goroutine: park the
 	// new table size for it instead of racing the response encoding
