@@ -242,11 +242,9 @@ func TestTimedOutRequestsDoNotPoisonTheConnection(t *testing.T) {
 
 		queued := 0
 
-		c.reqQueued.Range(func(_, _ any) bool {
-			queued++
-
-			return true
-		})
+		c.reqMu.Lock()
+		queued = len(c.reqQueued)
+		c.reqMu.Unlock()
 
 		if queued != 0 {
 			t.Errorf("connection still holds %d timed-out requests", queued)

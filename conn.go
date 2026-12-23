@@ -127,7 +127,9 @@ type Conn struct {
 	state    atomic.Int32
 	closeRef uint32
 
-	reqQueued sync.Map
+	// reqQueued holds the requests on the wire by stream ID.
+	reqMu     sync.Mutex
+	reqQueued map[uint32]*Ctx
 
 	// strayBlock gathers the header block of a stream whose request is
 	// gone; it belongs to the readLoop
@@ -173,6 +175,7 @@ func NewConn(c net.Conn, opts ConnOpts) *Conn {
 		currentWindow:       1 << 20,
 		serverWindow:        65535,
 		serverInitialWindow: 65535,
+		reqQueued:           make(map[uint32]*Ctx),
 		in:                  make(chan *Ctx, 128),
 		out:                 make(chan *FrameHeader, 128),
 		bodyTasks:           make(chan bodyTask),
@@ -565,12 +568,7 @@ func (c *Conn) writeLoop() {
 			lastErr = io.ErrUnexpectedEOF
 		}
 
-		c.reqQueued.Range(func(_, v any) bool {
-			r := v.(*Ctx)
-			c.resolveCtx(r, lastErr)
-
-			return true
-		})
+		c.failQueued(lastErr)
 
 		// the requests still queued never reached the wire. Close first:
 		// it releases the callers blocked in Write on a full queue, which
@@ -610,12 +608,13 @@ loop:
 			}
 
 			err := c.writeRequest(ctx)
+			if err != nil {
+				c.resolveCtx(ctx, err)
+			}
 
 			ctx.mu.Unlock()
 
 			if err != nil {
-				c.resolveCtx(ctx, err)
-
 				if errors.Is(err, ErrNotAvailableStreams) || errors.Is(err, ErrNoMoreStreamIDs) {
 					continue
 				}
@@ -667,13 +666,37 @@ func (c *Conn) writeFrame(fr *FrameHeader) error {
 func (c *Conn) finish(r *Ctx, stream uint32, err error) {
 	// the request can finish from the readLoop, its body sender or a
 	// cancel: only the first one counts
-	if _, ok := c.reqQueued.LoadAndDelete(stream); !ok {
+	c.reqMu.Lock()
+	_, ok := c.reqQueued[stream]
+	delete(c.reqQueued, stream)
+	c.reqMu.Unlock()
+
+	if !ok {
 		return
 	}
 
 	c.openStreams.Add(-1)
 
 	c.resolveCtx(r, err)
+}
+
+// failQueued resolves every request on the wire with err.
+func (c *Conn) failQueued(err error) {
+	c.reqMu.Lock()
+
+	failed := make([]*Ctx, 0, len(c.reqQueued))
+	for _, r := range c.reqQueued {
+		failed = append(failed, r)
+	}
+
+	clear(c.reqQueued)
+	c.reqMu.Unlock()
+
+	c.openStreams.Add(-int32(len(failed)))
+
+	for _, r := range failed {
+		c.resolveCtx(r, err)
+	}
 }
 
 // resolveCtx delivers the request's outcome to the caller. While a body
@@ -718,11 +741,7 @@ func (c *Conn) readLoop() {
 
 		c.setLastErr(err)
 
-		c.reqQueued.Range(func(_, v any) bool {
-			c.resolveCtx(v.(*Ctx), err)
-
-			return true
-		})
+		c.failQueued(err)
 	}()
 
 	for {
@@ -742,13 +761,14 @@ func (c *Conn) readLoop() {
 			break
 		}
 
-		ri, ok := c.reqQueued.Load(fr.Stream())
-		if ok && !ri.(*Ctx).acquire() {
+		c.reqMu.Lock()
+		r, ok := c.reqQueued[fr.Stream()]
+		c.reqMu.Unlock()
+
+		if ok && !r.acquire() {
 			// the caller took the request back (a cancel or a teardown
 			// resolved it): drop the stream, and let what it gathered
 			// of a header block be decoded as a stray one
-			r := ri.(*Ctx)
-
 			c.finish(r, fr.Stream(), ErrRequestCanceled)
 			c.strayBlock = append(c.strayBlock[:0], r.headerBlock...)
 
@@ -756,8 +776,6 @@ func (c *Conn) readLoop() {
 		}
 
 		if ok {
-			r := ri.(*Ctx)
-
 			endStream, err := c.readStream(fr, r)
 
 			r.mu.Unlock()
@@ -905,7 +923,9 @@ func (c *Conn) writeRequest(ctx *Ctx) error {
 
 	// store the ctx before sending the request
 	ctx.streamID.Store(id)
-	c.reqQueued.Store(id, ctx)
+	c.reqMu.Lock()
+	c.reqQueued[id] = ctx
+	c.reqMu.Unlock()
 
 	_, err := fr.WriteTo(c.bw)
 	if err == nil && hasBody {
@@ -948,7 +968,9 @@ func (c *Conn) writeRequest(ctx *Ctx) error {
 	if err != nil {
 		c.setLastErr(err)
 		// if we had any error, remove it from the reqQueued.
-		c.reqQueued.Delete(id)
+		c.reqMu.Lock()
+		delete(c.reqQueued, id)
+		c.reqMu.Unlock()
 	}
 
 	ReleaseHeaderField(hf)
@@ -1025,7 +1047,11 @@ func (c *Conn) waitSendWindow(ctx *Ctx, id uint32, want int64) int64 {
 			return -1
 		}
 
-		if _, ok := c.reqQueued.Load(id); !ok {
+		c.reqMu.Lock()
+		_, ok := c.reqQueued[id]
+		c.reqMu.Unlock()
+
+		if !ok {
 			return -1
 		}
 

@@ -740,6 +740,16 @@ func (sc *serverConn) handleStreams() {
 		sc.writeFrame(closeConnSentinel)
 	}
 
+	// handled is the frame of the previous iteration, released once the
+	// next one arrives or the loop ends.
+	var handled *FrameHeader
+
+	defer func() {
+		if handled != nil {
+			ReleaseFrameHeader(handled)
+		}
+	}()
+
 loop:
 	for {
 		select {
@@ -900,6 +910,12 @@ loop:
 			if !ok {
 				return
 			}
+
+			if handled != nil {
+				ReleaseFrameHeader(handled)
+			}
+
+			handled = fr
 
 			isClosing := sc.getState() == connStateClosed
 
@@ -1621,8 +1637,14 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 		return NewGoAwayError(EnhanceYourCalm, "header block too large")
 	}
 
-	b := append(strm.previousHeaderBytes, fragment...)
+	b := fragment
+	if len(strm.previousHeaderBytes) != 0 {
+		strm.previousHeaderBytes = append(strm.previousHeaderBytes, fragment...)
+		b = strm.previousHeaderBytes
+	}
+
 	hf := AcquireHeaderField()
+	defer ReleaseHeaderField(hf)
 	req := &strm.ctx.Request
 
 	var err error

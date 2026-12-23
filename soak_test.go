@@ -317,11 +317,9 @@ func TestSoakUploads(t *testing.T) {
 	for _, c := range conns {
 		queued := 0
 
-		c.reqQueued.Range(func(_, _ any) bool {
-			queued++
-
-			return true
-		})
+		c.reqMu.Lock()
+		queued = len(c.reqQueued)
+		c.reqMu.Unlock()
 
 		if queued != 0 {
 			t.Errorf("connection still holds %d finished requests", queued)

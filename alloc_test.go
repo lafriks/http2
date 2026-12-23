@@ -91,10 +91,8 @@ func TestAllocsPerRequest(t *testing.T) {
 
 	perRequest := float64(after.Mallocs-before.Mallocs) / n
 
-	// Around 20 today: the request Ctx, its channel and its cancel timer are
-	// allocated per request, and so are the decoded header fields. The ceiling
-	// catches anything that starts allocating more per request or per frame.
-	const ceiling = 25
+	// Around 1 with the request Ctx, its timer and the frames pooled.
+	const ceiling = 10
 
 	t.Logf("%.2f allocations per request", perRequest)
 

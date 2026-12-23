@@ -76,6 +76,25 @@ type Ctx struct {
 	// Response; done marks that the caller took them back.
 	mu   sync.Mutex
 	done bool
+
+	// conn is the connection of the request, for the cancel timer.
+	conn atomic.Pointer[Conn]
+	// timer cancels the request after ClientOpts.MaxResponseTime.
+	timer *time.Timer
+}
+
+var clientCtxPool = sync.Pool{
+	New: func() any {
+		return &Ctx{
+			Err: make(chan error, 1),
+		}
+	},
+}
+
+// timeout cancels the request, it runs on the cancel timer.
+func (ctx *Ctx) timeout() {
+	// cancel waits out a body sender that may still hold the request
+	ctx.conn.Load().cancel(ctx)
 }
 
 // acquire locks the Ctx for a connection loop to work on its Request or
@@ -276,31 +295,34 @@ func (cl *Client) roundTripOnce(req *fasthttp.Request, res *fasthttp.Response) e
 		return err
 	}
 
-	ch := make(chan error, 1)
+	ctx := clientCtxPool.Get().(*Ctx)
 
-	var cancelTimer *time.Timer
-
-	ctx := &Ctx{
-		Request:  req,
-		Response: res,
-		Err:      ch,
+	// a result that landed after the previous request was answered
+	select {
+	case <-ctx.Err:
+	default:
 	}
 
+	ctx.Request = req
+	ctx.Response = res
+	ctx.conn.Store(c)
+
+	stopped := true
+
 	if cl.opts.MaxResponseTime > 0 {
-		cancelTimer = time.AfterFunc(cl.opts.MaxResponseTime, func() {
-			// cancel resolves the request with ErrRequestCanceled; going
-			// through it (instead of writing to ch directly) waits out a
-			// body sender that may still hold the request
-			c.cancel(ctx)
-		})
+		if ctx.timer == nil {
+			ctx.timer = time.AfterFunc(cl.opts.MaxResponseTime, ctx.timeout)
+		} else {
+			ctx.timer.Reset(cl.opts.MaxResponseTime)
+		}
 	}
 
 	c.Write(ctx)
 
-	err = <-ch
+	err = <-ctx.Err
 
-	if cancelTimer != nil {
-		cancelTimer.Stop()
+	if cl.opts.MaxResponseTime > 0 {
+		stopped = ctx.timer.Stop()
 	}
 
 	// the loops may still be part way through this request (a frame being
@@ -311,7 +333,23 @@ func (cl *Client) roundTripOnce(req *fasthttp.Request, res *fasthttp.Response) e
 	ctx.done = true
 	ctx.mu.Unlock()
 
-	// ch is never closed: the connection can still resolve this request
+	// only an answered request is known to be out of the connection's
+	// hands, any other Ctx is left to the garbage collector
+	if err == nil && stopped {
+		ctx.Request = nil
+		ctx.Response = nil
+		ctx.streamID.Store(0)
+		ctx.sendWindow = 0
+		ctx.finishPending = false
+		ctx.finishErr = nil
+		ctx.headerBlock = ctx.headerBlock[:0]
+		ctx.blockEndStream = false
+		ctx.done = false
+
+		clientCtxPool.Put(ctx)
+	}
+
+	// Err is never closed: the connection can still resolve this request
 	// after the return, and the send is non-blocking
 
 	return err
