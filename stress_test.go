@@ -102,6 +102,8 @@ func TestStressManyClients(t *testing.T) {
 				return
 			}
 
+			defer func() { _ = ClientFrom(hc).Close() }()
+
 			for i := 0; i < requestsPerClient; i++ {
 				id := fmt.Sprintf("%d-%d", c, i)
 
@@ -173,6 +175,8 @@ func waitForServer(t *testing.T, addr string) {
 		}
 
 		if err := ConfigureClient(hc, ClientOpts{}); err == nil {
+			_ = ClientFrom(hc).Close()
+
 			return
 		} else if time.Now().After(deadline) {
 			t.Fatalf("server never came up: %v", err)

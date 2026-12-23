@@ -179,9 +179,11 @@ func TestSoakLongLivedConnections(t *testing.T) {
 		}
 	}
 
-	// Warm up first: pools and buffers fill on the first pass, and that growth
-	// is not a leak.
-	traffic()
+	// Warm up first: pools and buffers fill, and the server's table of closed
+	// streams grows to its cap of 1024 per connection. That growth is not a leak.
+	for r := 0; r < 1024/perRound+2; r++ {
+		traffic()
+	}
 
 	var early, late uint64
 

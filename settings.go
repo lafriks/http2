@@ -10,8 +10,6 @@ const (
 	defaultConcurrentStreams uint32 = 100
 	defaultWindowSize        uint32 = 1<<16 - 1
 	defaultDataFrameSize     uint32 = 1 << 14
-
-	maxFrameSize = 1<<24 - 1
 )
 
 // FrameSettings string values (https://httpwg.org/specs/rfc7540.html#SettingValues)

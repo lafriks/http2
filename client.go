@@ -338,6 +338,7 @@ func (cl *Client) roundTripOnce(req *fasthttp.Request, res *fasthttp.Response) e
 	if err == nil && stopped {
 		ctx.Request = nil
 		ctx.Response = nil
+		ctx.conn.Store(nil)
 		ctx.streamID.Store(0)
 		ctx.sendWindow = 0
 		ctx.finishPending = false

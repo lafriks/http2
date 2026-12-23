@@ -65,6 +65,8 @@ func TestClientServerRoundTrip(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	defer func() { _ = ClientFrom(hc).Close() }()
+
 	// Several requests on the same client exercise connection reuse: each one
 	// opens a new stream on the connection established above.
 	for i := 0; i < 5; i++ {

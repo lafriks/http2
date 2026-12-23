@@ -168,7 +168,7 @@ func NewConn(c net.Conn, opts ConnOpts) *Conn {
 	nc := &Conn{
 		c:                   c,
 		br:                  bufio.NewReaderSize(c, 4096),
-		bw:                  bufio.NewWriterSize(c, maxFrameSize),
+		bw:                  bufio.NewWriterSize(c, 1<<16),
 		enc:                 AcquireHPACK(),
 		dec:                 AcquireHPACK(),
 		maxWindow:           1 << 20,
